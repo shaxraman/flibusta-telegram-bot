@@ -409,7 +409,7 @@ def parse_related_books(markup: str, role: str, limit: int) -> list[SearchResult
                 active = False
             continue
         match = re.fullmatch(r"/?b/(\d+)", node.get("href", ""))
-        if not match or match[1] in seen or (catalog and match[1] not in catalog):
+        if not match or match[1] in seen or (role == "series" and catalog and match[1] not in catalog):
             continue
         if not active and not (artist and _artist_credit(artist, str(node.next_sibling))):
             continue

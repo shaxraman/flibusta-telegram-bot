@@ -50,6 +50,24 @@ def test_translator_listing_skips_translator_in_author_column() -> None:
     assert [(b.title, b.author) for b in books] == [("Пример", "Автор")]
 
 
+def test_translator_listing_includes_book_without_checkbox() -> None:
+    markup = """
+    <div id="main">
+      <input name="bchk1"><a href="/b/1">Другая книга</a>
+      <h3>Переводы</h3><p class="genre"><a href="/g/29">Контркультура</a></p>
+      - <a href="/b/117856">Бойцовский клуб</a>
+      <span style="size">535K, 166 с.</span>
+      <a href="/b/117856/read">(читать)</a>
+      <a href="/a/9261">Чак Паланик</a>
+      <h3>Впечатления</h3><a href="/b/2">Посторонняя книга</a>
+    </div>
+    """
+    books = parse_related_books(markup, "translator", 10)
+    assert [(book.book_id, book.title, book.author) for book in books] == [
+        ("117856", "Бойцовский клуб", "Чак Паланик")
+    ]
+
+
 def test_parse_search_results() -> None:
     markup = """
     <ul>
