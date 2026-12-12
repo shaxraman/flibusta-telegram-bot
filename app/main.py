@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from asyncio import sleep
+from asyncio import Semaphore, sleep
 from dataclasses import dataclass
 from html import escape
 from time import monotonic
@@ -44,6 +44,7 @@ BOOK_SEARCH_BUTTON = "Поиск книги"
 AUTHOR_SEARCH_BUTTON = "Поиск автора"
 BOOK_MODE = "book"
 AUTHOR_MODE = "author"
+DOWNLOAD_CONCURRENCY = 2
 
 router = Router()
 
@@ -72,6 +73,7 @@ class AuthorSession:
 search_sessions: dict[str, SearchSession] = {}
 author_sessions: dict[str, AuthorSession] = {}
 user_search_modes: dict[int, str] = {}
+download_semaphore = Semaphore(DOWNLOAD_CONCURRENCY)
 
 flibusta = FlibustaClient(
     settings.base_url,
@@ -474,6 +476,17 @@ async def download_book(callback: CallbackQuery) -> None:
         lambda: callback.message.answer(f"Скачиваю {escape(fmt.upper())}...")
     )
 
+    async with download_semaphore:
+        await _perform_download(callback, book_id, fmt, status_message, started_at)
+
+
+async def _perform_download(
+    callback: CallbackQuery,
+    book_id: str,
+    fmt: str,
+    status_message: Message | None,
+    started_at: float,
+) -> None:
     try:
         details = await flibusta.details(book_id)
         target = next((item for item in details.formats if item.code == fmt), None)

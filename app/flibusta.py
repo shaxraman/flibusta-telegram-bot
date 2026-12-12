@@ -19,6 +19,8 @@ DOWNLOAD_CHUNK_SIZE = 256 * 1024
 DOWNLOAD_PROGRESS_INTERVAL_SECONDS = 5
 SEARCH_ENRICH_DUPLICATES_LIMIT = 6
 SEARCH_ENRICH_CONCURRENCY = 3
+DETAILS_CACHE_TTL_SECONDS = 300
+DETAILS_CACHE_MAX_ENTRIES = 200
 
 
 @dataclass(frozen=True)
@@ -88,6 +90,7 @@ class FlibustaClient:
                 "Accept-Language": "ru,en;q=0.8",
             },
         )
+        self._details_cache: dict[str, tuple[float, BookDetails]] = {}
 
     async def close(self) -> None:
         if self._own_client:
@@ -118,9 +121,23 @@ class FlibustaClient:
         return parse_author_page(response.text, author_id, limit=limit)
 
     async def details(self, book_id: str) -> BookDetails:
+        cached = self._details_cache.get(book_id)
+        now = monotonic()
+        if cached is not None:
+            cached_at, details = cached
+            if now - cached_at < DETAILS_CACHE_TTL_SECONDS:
+                return details
+            self._details_cache.pop(book_id, None)
+
         page_url = urljoin(self.base_url + "/", f"b/{book_id}")
         response = await self._get(page_url)
-        return parse_book_details(response.text, self.base_url, book_id, page_url)
+        details = parse_book_details(response.text, self.base_url, book_id, page_url)
+
+        if len(self._details_cache) >= DETAILS_CACHE_MAX_ENTRIES:
+            oldest_book_id = min(self._details_cache, key=lambda key: self._details_cache[key][0])
+            self._details_cache.pop(oldest_book_id, None)
+        self._details_cache[book_id] = (monotonic(), details)
+        return details
 
     async def _enrich_duplicate_search_results(self, results: list[SearchResult]) -> list[SearchResult]:
         book_ids = _duplicate_result_ids(results)[:SEARCH_ENRICH_DUPLICATES_LIMIT]
