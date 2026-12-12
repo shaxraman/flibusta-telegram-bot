@@ -13,7 +13,7 @@ from app.pagination import SEARCH_PAGE_SIZE, page_items, total_pages
 from app.bot.runtime import (Card, cards, flibusta, logger, search_sessions, settings, version_slots,
     callback_answer, elapsed, log_user_action, telegram_retry)
 from app.bot.views import (_book_text, _create_search_session, _formats_keyboard, _page_buttons,
-    _search_results_keyboard, _search_results_text, _version_count)
+    _prune_sessions, _search_results_keyboard, _search_results_text, _version_count)
 router = Router()
 
 @router.callback_query(F.data.startswith("book:"))
