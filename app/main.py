@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import logging
-from asyncio import Semaphore, sleep
-from dataclasses import dataclass
+from asyncio import Semaphore, gather, sleep, timeout
+from dataclasses import dataclass, replace
 from html import escape
 from time import monotonic
 from typing import Awaitable, Callable, TypeVar
@@ -29,7 +29,9 @@ from aiogram.types import User
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from app.config import Settings
-from app.flibusta import AuthorResult, BookDetails, DownloadFormat, DownloadTooLarge, FlibustaClient, FlibustaError
+from app.flibusta import (
+    AuthorResult, BookDetails, DownloadFormat, DownloadTooLarge, FlibustaClient, FlibustaError, SearchResult,
+)
 from app.pagination import SEARCH_PAGE_SIZE, page_items, total_pages
 
 settings = Settings()
@@ -58,7 +60,7 @@ class SearchSession:
     query: str
     title: str | None
     page: int
-    results: list
+    groups: list[list[SearchResult]]
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,7 @@ search_sessions: dict[str, SearchSession] = {}
 author_sessions: dict[str, AuthorSession] = {}
 user_search_modes: dict[int, str] = {}
 download_semaphore = Semaphore(DOWNLOAD_CONCURRENCY)
+version_slots = Semaphore(3)
 
 flibusta = FlibustaClient(
     settings.base_url,
@@ -188,7 +191,10 @@ async def search_text(message: Message) -> None:
 
 @router.callback_query(F.data.startswith("book:"))
 async def show_book(callback: CallbackQuery) -> None:
-    book_id = callback.data.split(":", 1)[1]
+    await _open_book(callback, callback.data.split(":", 1)[1])
+
+
+async def _open_book(callback: CallbackQuery, book_id: str, back: InlineKeyboardButton | None = None) -> None:
     started_at = monotonic()
     log_user_action(callback.from_user, callback.message.chat.id, "book_open", book_id=book_id)
     await callback_answer(callback)
@@ -216,9 +222,87 @@ async def show_book(callback: CallbackQuery) -> None:
         formats=",".join(item.code for item in details.formats) or "none",
         duration=elapsed(started_at),
     )
-    await telegram_retry(
-        lambda: callback.message.answer(_book_text(details), reply_markup=_formats_keyboard(details))
-    )
+    send = callback.message.edit_text if back else callback.message.answer
+    await telegram_retry(lambda: send(_book_text(details), reply_markup=_formats_keyboard(details, back)))
+
+
+async def _version_label(item: SearchResult, number: int) -> str:
+    try:
+        async with timeout(4):
+            async with version_slots:
+                details = await flibusta.details(item.book_id)
+    except (TimeoutError, FlibustaError):
+        return f"Версия {number} · ID {item.book_id}"
+
+    parts = [f"№{number}"]
+    if details.formats:
+        parts.append("/".join(fmt.label for fmt in details.formats[:3]))
+    else:
+        parts.append("Нет форматов")
+    if details.file_size:
+        parts.append(details.file_size)
+    if details.pages:
+        parts.append(f"{details.pages} с.")
+    if details.translators:
+        parts.append(f"пер. {details.translators[0]}")
+    if details.illustrators:
+        parts.append("иллюстрации")
+    return " · ".join(parts)[:64]
+
+
+@router.callback_query(F.data.startswith("versions:"))
+@router.callback_query(F.data.startswith("pick:"))
+async def browse_versions(callback: CallbackQuery) -> None:
+    try:
+        action, session_id, index_raw, position_raw = callback.data.split(":")
+        index, position = int(index_raw), int(position_raw)
+    except ValueError:
+        await callback_answer(callback, "Некорректная кнопка.")
+        return
+
+    session = search_sessions.get(session_id)
+    if session is None:
+        await callback_answer(callback, "Поиск устарел. Запусти его ещё раз.")
+        return
+    if callback.from_user.id != session.user_id or callback.message.chat.id != session.chat_id:
+        await callback_answer(callback, "Это не твоя выдача.")
+        return
+    if not 0 <= index < len(session.groups):
+        await callback_answer(callback, "Книга не найдена.")
+        return
+
+    group = session.groups[index]
+    pages = total_pages(len(group))
+    limit = len(group) if action == "pick" else pages
+    if not 0 <= position < limit:
+        await callback_answer(callback, "Версия не найдена.")
+        return
+
+    prefix = f"versions:{session_id}:{index}"
+    back = InlineKeyboardButton(text="‹ К книгам", callback_data=f"page:{session_id}:{index // SEARCH_PAGE_SIZE}")
+    if action == "pick":
+        if len(group) > 1:
+            back = InlineKeyboardButton(
+                text="‹ К версиям", callback_data=f"{prefix}:{position // SEARCH_PAGE_SIZE}"
+            )
+        await _open_book(callback, group[position].book_id, back)
+        return
+
+    await callback_answer(callback, "Загружаю версии…")
+    start = position * SEARCH_PAGE_SIZE
+    items = page_items(group, position)
+    labels = await gather(*(_version_label(item, i + 1) for i, item in enumerate(items, start)))
+    if search_sessions.get(session_id) is not session:
+        return
+    keyboard = InlineKeyboardBuilder()
+    for i, label in enumerate(labels, start):
+        keyboard.row(InlineKeyboardButton(text=label, callback_data=f"pick:{session_id}:{index}:{i}"))
+    _page_buttons(keyboard, position, pages, prefix)
+    keyboard.row(back)
+    heading = f"<b>{escape(group[0].title)}</b> · {_version_count(len(group))}"
+    if group[0].author:
+        heading += f"\n{escape(group[0].author)}"
+    await telegram_retry(lambda: callback.message.edit_text(heading, reply_markup=keyboard.as_markup()))
 
 
 @router.callback_query(F.data.startswith("bauthor:"))
@@ -234,7 +318,7 @@ async def show_book_author_books(callback: CallbackQuery) -> None:
         author_id=author_id,
     )
     try:
-        author_name, books = await flibusta.author_books(author_id, limit=settings.search_results_limit)
+        author_name, books = await flibusta.author_books(author_id, limit=settings.author_books_limit)
     except FlibustaError as exc:
         log_user_action(
             callback.from_user,
@@ -272,7 +356,7 @@ async def show_book_author_books(callback: CallbackQuery) -> None:
         author_id=author_id,
         author=author_name,
         books=len(books),
-        pages=total_pages(len(books)),
+        pages=total_pages(len(book_session.groups)),
         duration=elapsed(started_at),
     )
     await telegram_retry(
@@ -304,21 +388,13 @@ async def paginate_search(callback: CallbackQuery) -> None:
         await telegram_retry(lambda: callback.message.answer("Некорректная страница выдачи."))
         return
 
-    page_count = total_pages(len(session.results))
+    page_count = total_pages(len(session.groups))
     if page < 0 or page >= page_count:
         await callback_answer(callback)
         await telegram_retry(lambda: callback.message.answer("Такой страницы выдачи нет."))
         return
 
-    updated = SearchSession(
-        session_id=session.session_id,
-        user_id=session.user_id,
-        chat_id=session.chat_id,
-        query=session.query,
-        title=session.title,
-        page=page,
-        results=session.results,
-    )
+    updated = replace(session, page=page)
     search_sessions[session_id] = updated
     log_user_action(
         callback.from_user,
@@ -413,7 +489,7 @@ async def show_author_books(callback: CallbackQuery) -> None:
         author_id=author_id,
     )
     try:
-        author_name, books = await flibusta.author_books(author_id, limit=settings.search_results_limit)
+        author_name, books = await flibusta.author_books(author_id, limit=settings.author_books_limit)
     except FlibustaError as exc:
         log_user_action(
             callback.from_user,
@@ -451,7 +527,7 @@ async def show_author_books(callback: CallbackQuery) -> None:
         author_id=author_id,
         author=author_name,
         books=len(books),
-        pages=total_pages(len(books)),
+        pages=total_pages(len(book_session.groups)),
         duration=elapsed(started_at),
     )
     await telegram_retry(
@@ -686,7 +762,7 @@ async def send_search_results(message: Message, query: str) -> None:
         "search_ok",
         query=query,
         results=len(results),
-        pages=total_pages(len(results)),
+        pages=total_pages(len(session.groups)),
         duration=elapsed(started_at),
     )
     await telegram_retry(
@@ -803,11 +879,33 @@ def short_log_value(value: object, limit: int = 160) -> str:
     return text[: limit - 3] + "..."
 
 
+def _group_books(results: list[SearchResult]) -> list[list[SearchResult]]:
+    groups: dict[tuple[str, str], list[SearchResult]] = {}
+    for item in results:
+        title = " ".join(item.title.casefold().split())
+        # Without an author, equal titles may belong to unrelated works.
+        author = " ".join(item.author.casefold().split()) if item.author else f"#{item.book_id}"
+        groups.setdefault((title, author), []).append(item)
+    return list(groups.values())
+
+
+def _version_count(count: int) -> str:
+    if 11 <= count % 100 <= 14:
+        word = "версий"
+    elif count % 10 == 1:
+        word = "версия"
+    elif 2 <= count % 10 <= 4:
+        word = "версии"
+    else:
+        word = "версий"
+    return f"{count} {word}"
+
+
 def _create_search_session(
     user_id: int,
     chat_id: int,
     query: str,
-    results: list,
+    results: list[SearchResult],
     title: str | None = None,
 ) -> SearchSession:
     _prune_sessions(search_sessions)
@@ -819,7 +917,7 @@ def _create_search_session(
         query=query,
         title=title,
         page=0,
-        results=results,
+        groups=_group_books(results),
     )
     search_sessions[session.session_id] = session
     return session
@@ -847,7 +945,7 @@ def _prune_sessions(storage: dict[str, object]) -> None:
 
 
 def _search_results_text(session: SearchSession, title: str | None = None) -> str:
-    total_results = len(session.results)
+    total_results = len(session.groups)
     page_count = total_pages(total_results)
     start = session.page * SEARCH_PAGE_SIZE + 1
     end = min(total_results, (session.page + 1) * SEARCH_PAGE_SIZE)
@@ -860,37 +958,33 @@ def _search_results_text(session: SearchSession, title: str | None = None) -> st
 
 def _search_results_keyboard(session: SearchSession):
     keyboard = InlineKeyboardBuilder()
-    items = page_items(session.results, session.page)
-    for item in items:
-        label = item.title if not item.author else f"{item.title} - {item.author}"
-        keyboard.row(InlineKeyboardButton(text=label[:64], callback_data=f"book:{item.book_id}"))
+    start = session.page * SEARCH_PAGE_SIZE
+    for index, group in enumerate(page_items(session.groups, session.page), start):
+        item = group[0]
+        label = item.title
+        if not session.title and item.author:
+            label += f" - {item.author}"
+        if len(group) > 1:
+            label = f"{_version_count(len(group))} · {label}"
+            data = f"versions:{session.session_id}:{index}:0"
+        else:
+            data = f"pick:{session.session_id}:{index}:0"
+        keyboard.row(InlineKeyboardButton(text=label[:64], callback_data=data))
 
-    page_count = total_pages(len(session.results))
-    if page_count > 1:
-        nav_buttons: list[InlineKeyboardButton] = []
-        if session.page > 0:
-            nav_buttons.append(
-                InlineKeyboardButton(
-                    text="<< Назад",
-                    callback_data=f"page:{session.session_id}:{session.page - 1}",
-                )
-            )
-        nav_buttons.append(
-            InlineKeyboardButton(
-                text=f"{session.page + 1}/{page_count}",
-                callback_data="noop",
-            )
-        )
-        if session.page < page_count - 1:
-            nav_buttons.append(
-                InlineKeyboardButton(
-                    text="Еще >>",
-                    callback_data=f"page:{session.session_id}:{session.page + 1}",
-                )
-            )
-        keyboard.row(*nav_buttons)
-
+    _page_buttons(keyboard, session.page, total_pages(len(session.groups)), f"page:{session.session_id}")
     return keyboard.as_markup()
+
+
+def _page_buttons(keyboard: InlineKeyboardBuilder, page: int, count: int, prefix: str) -> None:
+    if count <= 1:
+        return
+    buttons = []
+    if page:
+        buttons.append(InlineKeyboardButton(text="‹ Назад", callback_data=f"{prefix}:{page - 1}"))
+    buttons.append(InlineKeyboardButton(text=f"{page + 1}/{count}", callback_data="noop"))
+    if page + 1 < count:
+        buttons.append(InlineKeyboardButton(text="Ещё ›", callback_data=f"{prefix}:{page + 1}"))
+    keyboard.row(*buttons)
 
 
 def _author_results_text(session: AuthorSession) -> str:
@@ -1002,9 +1096,9 @@ def _book_text(details: BookDetails) -> str:
     return "\n\n".join(parts)
 
 
-def _formats_keyboard(details: BookDetails):
+def _formats_keyboard(details: BookDetails, back: InlineKeyboardButton | None = None):
     author_buttons = [item for item in details.author_refs[:3] if item.author_id]
-    if not details.formats and not author_buttons:
+    if not details.formats and not author_buttons and not back:
         return None
 
     keyboard = InlineKeyboardBuilder()
@@ -1025,6 +1119,8 @@ def _formats_keyboard(details: BookDetails):
 
     if format_row:
         keyboard.row(*format_row)
+    if back:
+        keyboard.row(back)
 
     return keyboard.as_markup()
 

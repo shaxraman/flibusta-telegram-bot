@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     max_download_mb: int = Field(default=45, alias="MAX_DOWNLOAD_MB")
     telegram_max_upload_mb: int = Field(default=50, alias="TELEGRAM_MAX_UPLOAD_MB")
     search_results_limit: int = Field(default=40, alias="SEARCH_RESULTS_LIMIT")
+    author_books_limit: int = Field(default=250, ge=1, alias="AUTHOR_BOOKS_LIMIT")
 
     @property
     def base_url(self) -> str:
