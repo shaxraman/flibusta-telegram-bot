@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from asyncio import Semaphore, gather, sleep, timeout
 from dataclasses import dataclass, replace
 from html import escape
@@ -61,6 +62,15 @@ class SearchSession:
     title: str | None
     page: int
     groups: list[list[SearchResult]]
+    return_to: str | None = None
+
+
+@dataclass(frozen=True)
+class Card:
+    user_id: int
+    chat_id: int
+    details: BookDetails
+    back: InlineKeyboardButton | None
 
 
 @dataclass(frozen=True)
@@ -73,6 +83,7 @@ class AuthorSession:
     authors: list[AuthorResult]
 
 
+cards: dict[str, Card] = {}
 search_sessions: dict[str, SearchSession] = {}
 author_sessions: dict[str, AuthorSession] = {}
 user_search_modes: dict[int, str] = {}
@@ -222,8 +233,12 @@ async def _open_book(callback: CallbackQuery, book_id: str, back: InlineKeyboard
         formats=",".join(item.code for item in details.formats) or "none",
         duration=elapsed(started_at),
     )
+    _prune_sessions(cards)
+    key = uuid4().hex[:10]
+    card = Card(callback.from_user.id, callback.message.chat.id, details, back)
+    cards[key] = card
     send = callback.message.edit_text if back else callback.message.answer
-    await telegram_retry(lambda: send(_book_text(details), reply_markup=_formats_keyboard(details, back)))
+    await telegram_retry(lambda: send(_book_text(details), reply_markup=_formats_keyboard(card, key)))
 
 
 async def _version_label(item: SearchResult, number: int) -> str:
@@ -240,7 +255,7 @@ async def _version_label(item: SearchResult, number: int) -> str:
     else:
         parts.append("Нет форматов")
     if details.file_size:
-        parts.append(details.file_size)
+        parts.append(_display_size(details.file_size))
     if details.pages:
         parts.append(f"{details.pages} с.")
     if details.translators:
@@ -907,6 +922,7 @@ def _create_search_session(
     query: str,
     results: list[SearchResult],
     title: str | None = None,
+    return_to: str | None = None,
 ) -> SearchSession:
     _prune_sessions(search_sessions)
 
@@ -918,6 +934,7 @@ def _create_search_session(
         title=title,
         page=0,
         groups=_group_books(results),
+        return_to=return_to,
     )
     search_sessions[session.session_id] = session
     return session
@@ -962,7 +979,7 @@ def _search_results_keyboard(session: SearchSession):
     for index, group in enumerate(page_items(session.groups, session.page), start):
         item = group[0]
         label = item.title
-        if not session.title and item.author:
+        if item.author and not (session.title and session.query.startswith("author:")):
             label += f" - {item.author}"
         if len(group) > 1:
             label = f"{_version_count(len(group))} · {label}"
@@ -972,6 +989,8 @@ def _search_results_keyboard(session: SearchSession):
         keyboard.row(InlineKeyboardButton(text=label[:64], callback_data=data))
 
     _page_buttons(keyboard, session.page, total_pages(len(session.groups)), f"page:{session.session_id}")
+    if session.return_to:
+        keyboard.row(InlineKeyboardButton(text="‹ К книге", callback_data=session.return_to))
     return keyboard.as_markup()
 
 
@@ -1070,59 +1089,171 @@ def safe_proxy_info(proxy: str | None) -> str:
     return f"enabled scheme={scheme} host={host} port={parsed.port}"
 
 
+PREVIEW_LENGTH = 250
+ROLE_LABELS = {
+    "author": ("✍️ Автор", "Книги автора"),
+    "translator": ("Перевод", "Переводы"),
+    "illustrator": ("Художник", "Иллюстрации"),
+    "series": ("📚 Серия", "Серия"),
+}
+
+
+def _display_size(raw: str) -> str:
+    match = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*([KMG])B?", raw.upper())
+    if not match:
+        return raw
+    size = float(match[1].replace(",", "."))
+    unit = match[2]
+    if unit == "K" and size >= 1024:
+        size /= 1024
+        unit = "M"
+    number = f"{size:.1f}".rstrip("0").rstrip(".").replace(".", ",")
+    return number + " " + {"K": "КБ", "M": "МБ", "G": "ГБ"}[unit]
+
+
+def _short_names(names: list[str]) -> str:
+    result = []
+    for name in names[:4]:
+        words = name.split()
+        if len(words) == 3 and words[1].casefold().endswith(("вич", "вна", "ична", "ич")):
+            name = f"{words[0]} {words[2]}"
+        if len(names) >= 3 and len(name.split()) == 2:
+            first, last = name.split()
+            name = f"{first[0]}. {last}"
+        result.append(name)
+    return ", ".join(result) + (" и др." if len(names) > 4 else "")
+
+
 def _book_text(details: BookDetails) -> str:
-    parts = [f"<b>{escape(details.title)}</b>"]
-    if details.authors:
-        parts.append(escape(", ".join(details.authors[:5])))
-    if details.translators:
-        parts.append(f"Перевод: {escape(', '.join(details.translators[:5]))}")
-    if details.illustrators:
-        parts.append(f"Иллюстрации: {escape(', '.join(details.illustrators[:5]))}")
-
-    meta_parts: list[str] = []
-    if details.genres:
-        meta_parts.append(", ".join(details.genres[:3]))
+    lines = [f"<b>{escape(details.title)}</b>"]
+    for label, names in [
+        ("Автор" if len(details.authors) == 1 else "Авторы", details.authors),
+        ("Перевод", details.translators),
+        ("Иллюстрации", details.illustrators),
+    ]:
+        if names:
+            lines.append(f"{label}: {escape(_short_names(names))}")
+    meta = details.genres[:1]
     if details.file_size:
-        meta_parts.append(details.file_size)
+        meta.append(_display_size(details.file_size))
     if details.pages:
-        meta_parts.append(f"{details.pages} с.")
-    if meta_parts:
-        parts.append(escape(" · ".join(meta_parts)))
-
+        meta.append(f"{details.pages} с.")
+    if meta:
+        lines.append(escape(" · ".join(meta)))
     if details.annotation:
-        parts.append(escape(details.annotation))
+        preview = details.annotation
+        if len(preview) > PREVIEW_LENGTH:
+            preview = preview[:PREVIEW_LENGTH - 1].rsplit(" ", 1)[0].rstrip(".,") + "…"
+        lines.append("\n" + escape(preview))
     if not details.formats:
-        parts.append("Доступные форматы не найдены.")
-    return "\n\n".join(parts)
+        lines.append("Доступные форматы не найдены.")
+    return "\n".join(lines)
 
 
-def _formats_keyboard(details: BookDetails, back: InlineKeyboardButton | None = None):
-    author_buttons = [item for item in details.author_refs[:3] if item.author_id]
-    if not details.formats and not author_buttons and not back:
-        return None
+def _choices(details: BookDetails, role: str) -> list[tuple[str, str]]:
+    if role == "series":
+        return [(f"s/{sid}", name) for sid, name in details.series]
+    refs = {"author": details.author_refs, "translator": details.translator_refs,
+            "illustrator": details.illustrator_refs}[role]
+    return [(f"a/{item.author_id}", item.name) for item in refs if item.author_id]
 
+
+def _formats_keyboard(card: Card, key: str):
+    details = card.details
     keyboard = InlineKeyboardBuilder()
-    for item in author_buttons:
-        keyboard.row(
-            InlineKeyboardButton(
-                text=f"Автор: {item.name[:48]}",
-                callback_data=f"bauthor:{item.author_id}",
-            )
-        )
-
-    format_row: list[InlineKeyboardButton] = []
     for item in details.formats:
-        format_row.append(InlineKeyboardButton(text=item.label, callback_data=f"dl:{details.book_id}:{item.code}"))
-        if len(format_row) == 3:
-            keyboard.row(*format_row)
-            format_row = []
+        keyboard.button(text=item.label, callback_data=f"dl:{details.book_id}:{item.code}")
+    keyboard.adjust(3)
+    if details.annotation and len(details.annotation) > PREVIEW_LENGTH:
+        keyboard.row(InlineKeyboardButton(text="📖 Аннотация", callback_data=f"card:{key}:text:0"))
+    roles = []
+    for role, (label, _) in ROLE_LABELS.items():
+        choices = _choices(details, role)
+        if not choices:
+            continue
+        action = "open" if len(choices) == 1 else "list"
+        if role == "series":
+            label = f"📚 {choices[0][1][:48]}" if len(choices) == 1 else "📚 Серии"
+        button = InlineKeyboardButton(text=label, callback_data=f"card:{key}:{action}:{role}:0")
+        if role == "series":
+            keyboard.row(button)
+        else:
+            roles.append(button)
+    if roles:
+        keyboard.row(*roles)
+    if card.back:
+        keyboard.row(card.back)
+    return keyboard.as_markup() if keyboard.export() else None
 
-    if format_row:
-        keyboard.row(*format_row)
-    if back:
-        keyboard.row(back)
 
-    return keyboard.as_markup()
+@router.callback_query(F.data.startswith("card:"))
+async def navigate_card(callback: CallbackQuery) -> None:
+    match = re.fullmatch(r"card:([a-f0-9]{10}):(home|text|list|open)(?::([a-z]+))?:(\d{1,6})", callback.data)
+    if not match:
+        await callback_answer(callback, "Некорректная кнопка.")
+        return
+    key, action, role, number = match.groups()
+    card = cards.get(key)
+    if not card:
+        await callback_answer(callback, "Карточка устарела. Открой книгу заново.")
+        return
+    if (card.user_id, card.chat_id) != (callback.from_user.id, callback.message.chat.id):
+        await callback_answer(callback, "Это не твоя карточка.")
+        return
+    details = card.details
+    index = int(number)
+    home = f"card:{key}:home:0"
+    keyboard = InlineKeyboardBuilder()
+    await callback_answer(callback, "Загружаю книги…" if action == "open" else None)
+    if action == "home":
+        await telegram_retry(lambda: callback.message.edit_text(
+            _book_text(details), reply_markup=_formats_keyboard(card, key)
+        ))
+        return
+    if action == "text":
+        annotation = details.annotation or ""
+        length = 3000
+        if index * length >= len(annotation):
+            return
+        text = f"<b>{escape(details.title[:250])}</b>\n\n" + escape(annotation[index * length:(index + 1) * length])
+        _page_buttons(keyboard, index, (len(annotation) + length - 1) // length, f"card:{key}:text")
+    elif role in ROLE_LABELS:
+        choices = _choices(details, role)
+        heading = ROLE_LABELS[role][1]
+        if action == "list":
+            if index >= total_pages(len(choices)):
+                return
+            text = f"<b>{escape(details.title)}</b>\n{heading}"
+            for i, (_, name) in enumerate(page_items(choices, index), index * SEARCH_PAGE_SIZE):
+                keyboard.row(InlineKeyboardButton(text=name[:64], callback_data=f"card:{key}:open:{role}:{i}"))
+            _page_buttons(keyboard, index, total_pages(len(choices)), f"card:{key}:list:{role}")
+        else:
+            if index >= len(choices):
+                return
+            path, name = choices[index]
+            text = f"{heading}: <b>{escape(name)}</b>"
+            try:
+                if role == "author":
+                    _, books = await flibusta.author_books(path.split("/")[1], limit=settings.author_books_limit)
+                else:
+                    books = await flibusta.related_books(path, role, settings.author_books_limit)
+            except FlibustaError as exc:
+                await telegram_retry(lambda: callback.message.answer(escape(str(exc))))
+                return
+            if books:
+                session = _create_search_session(
+                    card.user_id, card.chat_id, f"{role}:{name}", books, title=text, return_to=home
+                )
+                await telegram_retry(lambda: callback.message.edit_text(
+                    _search_results_text(session), reply_markup=_search_results_keyboard(session)
+                ))
+                return
+            text += "\nНе удалось выделить книги в этом разделе."
+            keyboard.row(InlineKeyboardButton(text="Открыть на Флибусте", url=f"{flibusta.base_url}/{path}"))
+    else:
+        return
+    keyboard.row(InlineKeyboardButton(text="‹ К книге", callback_data=home))
+    await telegram_retry(lambda: callback.message.edit_text(text, reply_markup=keyboard.as_markup()))
 
 
 def main_reply_keyboard() -> ReplyKeyboardMarkup:

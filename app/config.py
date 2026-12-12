@@ -1,9 +1,15 @@
-from pydantic import Field, HttpUrl
+from pydantic import Field, HttpUrl, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_retired_search_options(cls, values):
+        retired = {"search_enrich_duplicates_limit", "search_enrich_concurrency"}
+        return {key: value for key, value in values.items() if key.lower() not in retired}
 
     telegram_bot_token: str = Field(alias="TELEGRAM_BOT_TOKEN")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")

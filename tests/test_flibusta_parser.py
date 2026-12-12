@@ -6,9 +6,48 @@ from app.flibusta import (
     parse_author_page,
     parse_author_results,
     parse_book_details,
+    parse_related_books,
     parse_search_results,
 )
 from app.pagination import page_items, total_pages
+
+
+def test_artist_credit_and_pdf_without_pages() -> None:
+    markup = """
+    <div id="main"><h1>Пример (pdf)</h1>
+    <a href="/a/1">Автор Книги</a> <a href="/a/2">Иван Петрович Иванов</a>
+    <a href="/a/3">Анна Смирнова</a>
+    Пример [худ. И. Иванов, А. Смирнова] <span style=size>14818K</span>
+    <a href="/b/5/download">(скачать pdf)</a></div>
+    """
+    book = parse_book_details(markup, "https://example.org", "5", "https://example.org/b/5")
+    assert book.title == "Пример"
+    assert book.authors == ["Автор Книги"]
+    assert [person.author_id for person in book.illustrator_refs] == ["2", "3"]
+    assert (book.file_size, book.pages) == ("14818K", None)
+    assert (book.formats[0].code, book.formats[0].label) == ("download", "PDF")
+
+
+def test_profile_uses_illustration_credits_only() -> None:
+    markup = """
+    <div id="main"><h1 class="title">Иван Иванов (иллюстратор)</h1>
+    <input name="bchk1"><a href="/b/1">Первая</a> [худ. И. Иванов]<br>
+    <input name="bchk2"><a href="/b/2">Вторая</a> [худ. А. Иванов]<br>
+    </div><aside><a href="/b/3">Третья</a></aside>
+    """
+    assert [b.book_id for b in parse_related_books(markup, "illustrator", 10)] == ["1"]
+    assert [b.book_id for b in parse_search_results(markup)] == ["1", "2"]
+
+
+def test_translator_listing_skips_translator_in_author_column() -> None:
+    markup = """
+    <h3>Переводы</h3>
+    <input name="bchk1"><a href="/b/1">Пример</a> (пер. <a href="/a/2">Переводчик</a>)
+    <span style=size>10K</span> <a href="/b/1/read">читать</a> - <a href="/a/3">Автор</a><br>
+    <h3>Впечатления</h3><a href="/b/2">Другая</a>
+    """
+    books = parse_related_books(markup, "translator", 10)
+    assert [(b.title, b.author) for b in books] == [("Пример", "Автор")]
 
 
 def test_parse_search_results() -> None:

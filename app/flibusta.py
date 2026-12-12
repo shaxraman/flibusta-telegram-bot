@@ -6,7 +6,7 @@ import re
 import zipfile
 from asyncio import sleep
 from io import BytesIO
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic
 from typing import Iterable
 from urllib.parse import quote_plus, urljoin, urlparse
@@ -55,6 +55,9 @@ class BookDetails:
     annotation: str | None
     formats: list[DownloadFormat]
     page_url: str
+    translator_refs: list[AuthorResult] = field(default_factory=list)
+    illustrator_refs: list[AuthorResult] = field(default_factory=list)
+    series: list[tuple[str, str]] = field(default_factory=list)
 
 
 class FlibustaError(RuntimeError):
@@ -121,6 +124,10 @@ class FlibustaClient:
         page_url = urljoin(self.base_url + "/", f"a/{author_id}")
         response = await self._get(page_url)
         return parse_author_page(response.text, author_id, limit=limit)
+
+    async def related_books(self, path: str, role: str, limit: int) -> list[SearchResult]:
+        response = await self._get(urljoin(self.base_url + "/", path))
+        return parse_related_books(response.text, role, limit)
 
     async def details(self, book_id: str) -> BookDetails:
         cached = self._details_cache.get(book_id)
@@ -304,7 +311,7 @@ def parse_search_results(markup: str, limit: int = 8) -> list[SearchResult]:
     results: list[SearchResult] = []
     seen: set[str] = set()
 
-    for link in soup.select('a[href^="/b/"], a[href^="b/"]'):
+    for link in (soup.select_one("#main") or soup).select('a[href^="/b/"], a[href^="b/"]'):
         href = link.get("href", "")
         match = re.search(r"/?b/(\d+)$", href)
         if not match:
@@ -332,7 +339,7 @@ def parse_author_results(markup: str, limit: int = 20) -> list[AuthorResult]:
     results: list[AuthorResult] = []
     seen: set[str] = set()
 
-    for link in soup.select('a[href^="/a/"], a[href^="a/"]'):
+    for link in (soup.select_one("#main") or soup).select('a[href^="/a/"], a[href^="a/"]'):
         href = link.get("href", "")
         match = re.search(r"/?a/(\d+)$", href)
         if not match:
@@ -365,6 +372,82 @@ def parse_author_page(markup: str, author_id: str, limit: int = 40) -> tuple[str
     return author_name or f"Автор {author_id}", normalized_books
 
 
+def parse_related_books(markup: str, role: str, limit: int) -> list[SearchResult]:
+    soup = BeautifulSoup(markup, "lxml")
+    main = soup.select_one("#main") or soup.body or soup
+    books = []
+    seen = set()
+    heading = main.select_one("h1.title") or main.find("h1")
+    artist = None
+    if role == "illustrator" and heading:
+        name = heading.get_text(" ", strip=True)
+        if re.search(r"\((?:иллюстратор|художник)\)", name, re.I):
+            artist = name.split("(")[0].strip()
+    catalog = {tag["name"][4:] for tag in main.select('input[name^="bchk"]')}
+    active = role == "series"
+    for node in main.find_all(["h2", "h3", "h4", "h5", "b", "strong", "a"]):
+        if node.name != "a":
+            if role == "series" or node.find_parent("a") or node.find("a", href=re.compile(r"^/?b/")):
+                continue
+            heading = _clean_text(node.get_text(" ", strip=True)).casefold()
+            if re.match(r"^(?:переводы?|переводчик|перевед[её]нные книги)\b", heading):
+                active = role == "translator"
+            elif re.match(r"^(?:иллюстрации|иллюстратор|художник|иллюстрированные книги)\b", heading):
+                active = role == "illustrator"
+            elif node.name.startswith("h") or re.match(r"^(?:книги|автор|редактор|составитель|соавтор|произведения)\b", heading):
+                active = False
+            continue
+        match = re.fullmatch(r"/?b/(\d+)", node.get("href", ""))
+        if not match or match[1] in seen or (catalog and match[1] not in catalog):
+            continue
+        if not active and not (artist and _artist_credit(artist, str(node.next_sibling))):
+            continue
+        title = _clean_text(node.get_text(" ", strip=True))
+        if not title:
+            continue
+        row = node.find_parent(["li", "tr", "p"])
+        author = _find_nearby_author(node) if row and not catalog else None
+        after_size = False
+        for sibling in node.next_siblings:
+            if sibling.name in ("br", "input", "hr"):
+                break
+            if sibling.name == "span" and "size" in sibling.get("style", ""):
+                after_size = True
+            if after_size and sibling.name == "a" and re.fullmatch(r"/?a/\d+", sibling.get("href", "")):
+                author = _clean_text(sibling.get_text(" ", strip=True))
+                break
+        books.append(SearchResult(match[1], title, author))
+        seen.add(match[1])
+        if len(books) >= limit:
+            break
+    return books
+
+
+def _artist_credit(name: str, text: str) -> bool:
+    words = name.split()
+    if len(words) < 2:
+        return False
+    initial = re.escape(words[0][0]) + r"\.\s*"
+    surname = re.escape(words[-1])
+    pattern = rf"(?<!\w)(?:{initial}{surname}\b|{surname}\s+{initial})"
+    return any(re.search(pattern, label, re.I) for label in re.findall(r"\[худ\.\s*([^\]]+)\]", text, re.I))
+
+
+def _credited_illustrator(person: AuthorResult, annotation: str) -> bool:
+    # Match an explicit illustration credit, including Russian genitive endings.
+    words = person.name.casefold().split()
+    if len(words) < 2:
+        return False
+
+    def stem(word: str) -> str:
+        return re.sub(r"(?:[аяйь])$", "", word.replace("ё", "е"))
+
+    for match in re.finditer(r"\b(?:иллюстрациями|иллюстрации|рисунками|художник)\s*[:–—-]?\s*([\w-]+)\s+([\w-]+)", annotation.casefold()):
+        if [stem(w) for w in match.groups()] == [stem(words[0]), stem(words[-1])]:
+            return True
+    return False
+
+
 def parse_book_details(markup: str, base_url: str, book_id: str, page_url: str) -> BookDetails:
     soup = BeautifulSoup(markup, "lxml")
     heading = _extract_book_heading(soup)
@@ -372,8 +455,25 @@ def parse_book_details(markup: str, base_url: str, book_id: str, page_url: str) 
     if not title:
         title = f"Книга {book_id}"
 
+    title = re.sub(r"\s*\((?:fb2|epub|mobi|pdf|txt|rtf)\)\s*$", "", title, flags=re.I)
+    main = soup.select_one("#main") or soup.body or soup
+    series = []
+    for link in main.select('a[href^="/s/"], a[href^="s/"]'):
+        match = re.fullmatch(r"/?s/(\d+)/?", link["href"])
+        name = _clean_text(link.get_text(" ", strip=True))
+        if match and name and name != "[Все]" and (match[1], name) not in series:
+            series.append((match[1], name))
+
+    annotation = _extract_annotation(soup)
+    candidates = _extract_author_refs(soup, heading_author)
     translators = _extract_contributor_refs(soup, role="translator")
     illustrators = _extract_contributor_refs(soup, role="illustrator")
+    size_tag = main.select_one('span[style*="size"]')
+    credits = str(size_tag.previous_sibling) if size_tag else ""
+    for item in candidates:
+        if _artist_credit(item.name, credits) or (annotation and _credited_illustrator(item, annotation)):
+            if item not in illustrators:
+                illustrators.append(item)
     non_author_ids = {
         item.author_id
         for item in [*translators, *illustrators]
@@ -382,7 +482,7 @@ def parse_book_details(markup: str, base_url: str, book_id: str, page_url: str) 
     non_author_names = {_normalize_name(item.name) for item in [*translators, *illustrators]}
     author_refs = [
         item
-        for item in _extract_author_refs(soup, heading_author)
+        for item in candidates
         if item.author_id not in non_author_ids and _normalize_name(item.name) not in non_author_names
     ]
     authors = [item.name for item in author_refs] or _extract_authors(soup, heading_author)
@@ -390,7 +490,6 @@ def parse_book_details(markup: str, base_url: str, book_id: str, page_url: str) 
     genres = _extract_genres(soup)
     file_size, pages = _extract_book_stats(soup)
 
-    annotation = _extract_annotation(soup)
     formats = _extract_formats(soup, base_url, book_id)
 
     return BookDetails(
@@ -406,6 +505,9 @@ def parse_book_details(markup: str, base_url: str, book_id: str, page_url: str) 
         annotation=annotation,
         formats=formats,
         page_url=page_url,
+        translator_refs=translators,
+        illustrator_refs=illustrators,
+        series=series,
     )
 
 
@@ -432,9 +534,6 @@ def _extract_author_name(soup: BeautifulSoup, author_id: str) -> str:
 
 
 def _extract_author_refs(soup: BeautifulSoup, heading_author: str | None) -> list[AuthorResult]:
-    if heading_author:
-        return [AuthorResult(author_id="", name=heading_author)]
-
     refs: list[AuthorResult] = []
     seen: set[str] = set()
     main = soup.select_one("#main") or soup.body or soup
@@ -463,6 +562,8 @@ def _extract_author_refs(soup: BeautifulSoup, heading_author: str | None) -> lis
         refs.append(AuthorResult(author_id=author_id, name=name))
         seen.add(author_id)
 
+    if heading_author and not refs:
+        return [AuthorResult(author_id="", name=heading_author)]
     return refs
 
 
@@ -612,6 +713,10 @@ def _extract_formats(soup: BeautifulSoup, base_url: str, book_id: str) -> list[D
         if text in {"ЧИТАТЬ", "READ", "ONLINE"}:
             continue
         label = known.get(code, text or code.upper())
+        if code == "download":
+            fmt = re.fullmatch(r"\(?СКАЧАТЬ\s+([A-Z0-9]+)\)?", text)
+            if fmt:
+                label = fmt[1]
         formats.append(DownloadFormat(code=code, label=label, url=urljoin(base_url + "/", href)))
         seen.add(code)
 
@@ -676,7 +781,7 @@ def _role_marker_matches(text: str, role: str) -> Iterable[re.Match[str]]:
     if role == "translator":
         return re.finditer(r"(?:перевод|пер\.)\s*:?", text, re.I)
     if role == "illustrator":
-        return re.finditer(r"(?:иллюстрац(?:ии|ия|ий)?|илл\.|художник|рисунки)\s*:?", text, re.I)
+        return re.finditer(r"(?:иллюстрац(?:ии|ия|ий)?|иллюстратор|илл\.|художник|рисунки)\s*:?", text, re.I)
     return iter(())
 
 
@@ -704,6 +809,11 @@ def _extract_book_stats(soup: BeautifulSoup) -> tuple[str | None, int | None]:
     if match:
         return match.group(1).upper().replace(" ", ""), int(match.group(2))
 
+    size_tag = main.select_one('span[style*="size"]')
+    if size_tag:
+        size = size_tag.get_text(strip=True).upper().replace(" ", "")
+        if re.fullmatch(r"\d+(?:[.,]\d+)?[KMG]B?", size):
+            return size, None
     pages_match = re.search(r"\b(\d+)\s*с\.", text, re.I)
     pages = int(pages_match.group(1)) if pages_match else None
     return None, pages
@@ -769,26 +879,33 @@ def _extract_authors(soup: BeautifulSoup, heading_author: str | None) -> list[st
 
 
 def _extract_annotation(soup: BeautifulSoup) -> str | None:
-    candidates: Iterable[str] = []
-    annotation_header = soup.find(string=re.compile("Аннотация", re.I))
-    if annotation_header:
-        parent = annotation_header.find_parent()
-        if parent:
-            candidates = [node.get_text(" ", strip=True) for node in parent.find_all_next(["p", "div"], limit=4)]
+    main = soup.select_one("#main") or soup.body or soup
+    block = main.select_one(".annotation, #annotation")
+    if block:
+        text = _clean_text(block.get_text(" ", strip=True))
+        if text:
+            return re.sub(r"^Аннотация\s*:?\s*", "", text, flags=re.I)
 
-    for text in candidates:
-        clean = _clean_text(text)
-        if clean and not clean.lower().startswith("аннотация"):
-            return clean[:1500]
-
-    for selector in (".annotation", "#annotation"):
-        node = soup.select_one(selector)
-        if node:
-            clean = _clean_text(node.get_text(" ", strip=True))
-            if clean:
-                return clean[:1500]
-
-    return None
+    header = main.find(string=re.compile(r"^\s*Аннотация\s*:?\s*$", re.I))
+    if not header:
+        return None
+    paragraphs = []
+    for node in header.find_all_next(["p", "div", "h1", "h2", "h3", "h4", "form", "hr"]):
+        if node.name not in {"p", "div"} or not any(parent is main for parent in node.parents):
+            break
+        if node.name == "div" and paragraphs:
+            break
+        if node.name == "div" and node.find("p"):
+            continue
+        text = _clean_text(node.get_text(" ", strip=True))
+        if not text:
+            continue
+        if node.select_one('a[href^="/b/"]') or re.search(r"\d+\s*[KMG]B?\s*,\s*\d+\s*с\.", text, re.I):
+            break
+        paragraphs.append(text)
+        if node.name == "div":
+            break
+    return "\n\n".join(paragraphs) or None
 
 
 def _find_nearby_author(link) -> str | None:
