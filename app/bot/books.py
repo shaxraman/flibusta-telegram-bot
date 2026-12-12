@@ -6,7 +6,7 @@ from html import escape
 from time import monotonic
 from uuid import uuid4
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramEntityTooLarge
 from aiogram.types import CallbackQuery, InlineKeyboardButton, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from app.flibusta import FlibustaError, SearchResult
@@ -58,16 +58,11 @@ async def _open_book(callback: CallbackQuery, book_id: str, back: InlineKeyboard
 
 async def _render_book_card(message: Message, card: Card, key: str, *, edit: bool) -> None:
     send = message.edit_text if edit else message.answer
-    text = _book_text(card.details)
-    keyboard = _formats_keyboard(card, key)
-    if card.details.cover_url:
-        preview = LinkPreviewOptions(url=card.details.cover_url, prefer_small_media=True)
-        try:
-            await telegram_retry(lambda: send(text, reply_markup=keyboard, link_preview_options=preview))
-            return
-        except TelegramBadRequest:
-            logger.debug("Telegram rejected book card with cover preview", exc_info=True)
-    await telegram_retry(lambda: send(text, reply_markup=keyboard, link_preview_options=LinkPreviewOptions(is_disabled=True)))
+    await telegram_retry(lambda: send(
+        _book_text(card.details),
+        reply_markup=_formats_keyboard(card, key),
+        link_preview_options=LinkPreviewOptions(is_disabled=True),
+    ))
 
 
 async def _version_label(item: SearchResult, number: int) -> str:
@@ -207,7 +202,7 @@ async def show_book_author_books(callback: CallbackQuery) -> None:
     )
 @router.callback_query(F.data.startswith("card:"))
 async def navigate_card(callback: CallbackQuery) -> None:
-    match = re.fullmatch(r"card:([a-f0-9]{10}):(home|text|list|open)(?::([a-z]+))?:(\d{1,6})", callback.data)
+    match = re.fullmatch(r"card:([a-f0-9]{10}):(home|cover|text|list|open)(?::([a-z]+))?:(\d{1,6})", callback.data)
     if not match:
         await callback_answer(callback, "Некорректная кнопка.")
         return
@@ -220,6 +215,19 @@ async def navigate_card(callback: CallbackQuery) -> None:
         await callback_answer(callback, "Это не твоя карточка.")
         return
     details = card.details
+    if action == "cover":
+        if not details.cover_url:
+            await callback_answer(callback, "Обложка недоступна.")
+            return
+        await callback_answer(callback, "Загружаю обложку…")
+        try:
+            photo = await telegram_retry(lambda: callback.message.answer_photo(details.cover_url))
+        except (TelegramBadRequest, TelegramEntityTooLarge):
+            logger.debug("Telegram rejected cover for book %s", details.book_id, exc_info=True)
+            photo = None
+        if photo is None:
+            await telegram_retry(lambda: callback.message.answer("Не удалось загрузить обложку."))
+        return
     index = int(number)
     home = f"card:{key}:home:0"
     keyboard = InlineKeyboardBuilder()

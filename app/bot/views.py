@@ -214,6 +214,8 @@ def _formats_keyboard(card: Card, key: str):
     for item in details.formats:
         keyboard.button(text=item.label, callback_data=f"dl:{details.book_id}:{item.code}")
     keyboard.adjust(3)
+    if details.cover_url:
+        keyboard.row(InlineKeyboardButton(text="🖼 Обложка", callback_data=f"card:{key}:cover:0"))
     if details.annotation and len(details.annotation) > PREVIEW_LENGTH:
         keyboard.row(InlineKeyboardButton(text="📖 Аннотация", callback_data=f"card:{key}:text:0"))
     roles = []
