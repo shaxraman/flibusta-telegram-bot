@@ -27,11 +27,13 @@ TELEGRAM_PROXY=socks5://user:password@host:port
    Подробные технические логи скачивания включаются через `LOG_LEVEL=DEBUG`.
    Лимит результатов поиска регулируется через `SEARCH_RESULTS_LIMIT`.
    Для списка книг одного автора действует отдельный лимит `AUTHOR_BOOKS_LIMIT` (по умолчанию 250 записей до группировки).
-4. Запустите:
+4. Скачайте готовый образ из GHCR и запустите бота:
 
 ```bash
-docker compose up --build
+docker compose up -d --pull always
 ```
+
+Для обновления повторите ту же команду. Образ поддерживает `linux/amd64` и `linux/arm64`.
 
 ## Команды
 

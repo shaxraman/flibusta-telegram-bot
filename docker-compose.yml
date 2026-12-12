@@ -1,7 +1,6 @@
 services:
   bot:
-    build:
-      context: .
+    image: ghcr.io/shaxraman/flibusta-telegram-bot:latest
     restart: unless-stopped
     env_file:
       - path: .env
