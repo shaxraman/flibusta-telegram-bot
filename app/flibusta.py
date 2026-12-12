@@ -4,7 +4,7 @@ import html
 import logging
 import re
 import zipfile
-from asyncio import sleep
+from asyncio import Semaphore, gather, sleep
 from io import BytesIO
 from dataclasses import dataclass
 from time import monotonic
@@ -17,6 +17,8 @@ from bs4 import BeautifulSoup
 logger = logging.getLogger(__name__)
 DOWNLOAD_CHUNK_SIZE = 256 * 1024
 DOWNLOAD_PROGRESS_INTERVAL_SECONDS = 5
+SEARCH_ENRICH_DUPLICATES_LIMIT = 6
+SEARCH_ENRICH_CONCURRENCY = 3
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,7 @@ class SearchResult:
     book_id: str
     title: str
     author: str | None
+    hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -97,7 +100,8 @@ class FlibustaClient:
 
         url = f"{self.base_url}/booksearch?ask={quote_plus(query)}"
         response = await self._get(url)
-        return parse_search_results(response.text, limit=limit)
+        results = parse_search_results(response.text, limit=limit)
+        return await self._enrich_duplicate_search_results(results)
 
     async def search_authors(self, query: str, limit: int = 20) -> list[AuthorResult]:
         query = query.strip()
@@ -117,6 +121,37 @@ class FlibustaClient:
         page_url = urljoin(self.base_url + "/", f"b/{book_id}")
         response = await self._get(page_url)
         return parse_book_details(response.text, self.base_url, book_id, page_url)
+
+    async def _enrich_duplicate_search_results(self, results: list[SearchResult]) -> list[SearchResult]:
+        book_ids = _duplicate_result_ids(results)[:SEARCH_ENRICH_DUPLICATES_LIMIT]
+        if not book_ids:
+            return results
+
+        semaphore = Semaphore(SEARCH_ENRICH_CONCURRENCY)
+
+        async def load_hint(book_id: str) -> tuple[str, str | None]:
+            async with semaphore:
+                try:
+                    details = await self.details(book_id)
+                except FlibustaError:
+                    logger.debug("Search enrichment failed: book_id=%s", book_id, exc_info=True)
+                    return book_id, None
+                return book_id, _details_result_hint(details)
+
+        loaded = await gather(*(load_hint(book_id) for book_id in book_ids))
+        hints = {book_id: hint for book_id, hint in loaded if hint}
+        if not hints:
+            return results
+
+        return [
+            SearchResult(
+                book_id=item.book_id,
+                title=item.title,
+                author=item.author,
+                hint=item.hint or hints.get(item.book_id),
+            )
+            for item in results
+        ]
 
     async def download(self, url: str, max_bytes: int) -> tuple[bytes, str, str]:
         response, content = await self._download(url, max_bytes)

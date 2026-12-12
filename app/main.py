@@ -97,6 +97,8 @@ async def start(message: Message) -> None:
 
 @router.message(Command("search"))
 async def search_command(message: Message, command: CommandObject) -> None:
+    if message.from_user:
+        user_search_modes.pop(message.from_user.id, None)
     query = (command.args or "").strip()
     if not query:
         log_user_action(message.from_user, message.chat.id, "search_empty")
@@ -109,6 +111,8 @@ async def search_command(message: Message, command: CommandObject) -> None:
 
 @router.message(Command("author"))
 async def author_command(message: Message, command: CommandObject) -> None:
+    if message.from_user:
+        user_search_modes.pop(message.from_user.id, None)
     query = (command.args or "").strip()
     if not query:
         log_user_action(message.from_user, message.chat.id, "author_search_empty")
@@ -131,15 +135,21 @@ async def mode_command(message: Message, command: CommandObject) -> None:
     if mode in {"author", "authors", "автор", "авторы"}:
         if message.from_user:
             user_search_modes[message.from_user.id] = AUTHOR_MODE
-        await telegram_retry(lambda: message.answer("Режим: поиск автора.", reply_markup=main_reply_keyboard()))
+        await telegram_retry(
+            lambda: message.answer(
+                "Следующее сообщение будет поиском автора.",
+                reply_markup=main_reply_keyboard(),
+            )
+        )
         return
 
     current_mode = user_search_modes.get(message.from_user.id if message.from_user else 0, BOOK_MODE)
-    current_text = "поиск автора" if current_mode == AUTHOR_MODE else "поиск книги"
     await telegram_retry(
         lambda: message.answer(
-            f"Сейчас: {current_text}.\n"
-            "Используй /mode book или /mode author.",
+            "Сейчас: ожидаю имя автора для одного поиска.\n"
+            "После него вернусь к поиску книг."
+            if current_mode == AUTHOR_MODE
+            else "Сейчас: поиск книг. Для одного поиска автора используй /mode author.",
             reply_markup=main_reply_keyboard(),
         )
     )
@@ -165,7 +175,7 @@ async def search_text(message: Message) -> None:
         await telegram_retry(lambda: message.answer("Напиши имя автора.", reply_markup=main_reply_keyboard()))
         return
 
-    mode = user_search_modes.get(message.from_user.id if message.from_user else 0, BOOK_MODE)
+    mode = user_search_modes.pop(message.from_user.id, BOOK_MODE) if message.from_user else BOOK_MODE
     if mode == AUTHOR_MODE:
         await send_author_results(message, text)
         return
@@ -476,8 +486,10 @@ async def download_book(callback: CallbackQuery) -> None:
                 fmt=fmt,
                 duration=elapsed(started_at),
             )
-            await telegram_retry(
-                lambda: callback.message.answer("Этот формат больше не найден на странице книги.")
+            await update_download_status(
+                callback,
+                status_message,
+                "Этот формат больше не найден на странице книги.",
             )
             return
 
@@ -501,7 +513,7 @@ async def download_book(callback: CallbackQuery) -> None:
             error=str(exc),
             duration=elapsed(started_at),
         )
-        await telegram_retry(lambda: callback.message.answer(str(exc)))
+        await update_download_status(callback, status_message, str(exc))
         return
 
     size_mb = len(content) / 1024 / 1024
@@ -517,11 +529,11 @@ async def download_book(callback: CallbackQuery) -> None:
             telegram_max_upload_mb=settings.telegram_max_upload_mb,
             duration=elapsed(started_at),
         )
-        await telegram_retry(
-            lambda: callback.message.answer(
-                f"Файл {size_mb:.1f} МБ больше лимита отправки Telegram "
-                f"({settings.telegram_max_upload_mb} МБ)."
-            )
+        await update_download_status(
+            callback,
+            status_message,
+            f"Файл {size_mb:.1f} МБ больше лимита отправки Telegram "
+            f"({settings.telegram_max_upload_mb} МБ).",
         )
         return
 
@@ -535,14 +547,11 @@ async def download_book(callback: CallbackQuery) -> None:
         size_mb=f"{size_mb:.2f}",
         duration=elapsed(started_at),
     )
-    if isinstance(status_message, Message):
-        await telegram_retry(
-            lambda: status_message.edit_text(f"Файл скачан ({size_mb:.1f} МБ), отправляю в Telegram...")
-        )
-    else:
-        await telegram_retry(
-            lambda: callback.message.answer(f"Файл скачан ({size_mb:.1f} МБ), отправляю в Telegram...")
-        )
+    await update_download_status(
+        callback,
+        status_message,
+        f"Файл скачан ({size_mb:.1f} МБ), отправляю в Telegram...",
+    )
 
     sent = await telegram_retry(
         lambda: callback.message.answer_document(BufferedInputFile(content, filename=filename)),
@@ -558,12 +567,14 @@ async def download_book(callback: CallbackQuery) -> None:
             filename=filename,
             duration=elapsed(started_at),
         )
-        await telegram_retry(
-            lambda: callback.message.answer(
-                "Не удалось отправить файл в Telegram. Если файл большой, попробуй другой формат."
-            )
+        await update_download_status(
+            callback,
+            status_message,
+            "Не удалось отправить файл в Telegram. Если файл большой, попробуй другой формат.",
         )
         return
+
+    await update_download_status(callback, status_message, f"Готово, файл отправлен ({size_mb:.1f} МБ).")
 
     log_user_action(
         callback.from_user,
@@ -575,6 +586,19 @@ async def download_book(callback: CallbackQuery) -> None:
         size_mb=f"{size_mb:.2f}",
         duration=elapsed(started_at),
     )
+
+
+async def update_download_status(
+    callback: CallbackQuery,
+    status_message: Message | None,
+    text: str,
+) -> None:
+    safe_text = escape(text)
+    if isinstance(status_message, Message):
+        updated = await telegram_retry(lambda: status_message.edit_text(safe_text))
+        if updated is not None:
+            return
+    await telegram_retry(lambda: callback.message.answer(safe_text))
 
 
 async def send_search_results(message: Message, query: str) -> None:
