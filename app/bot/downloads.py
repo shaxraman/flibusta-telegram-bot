@@ -11,6 +11,7 @@ from app.flibusta import DownloadFormat, DownloadTooLarge, FlibustaError
 from app.bot.runtime import (PROGRESS_INTERVAL, download_semaphore, flibusta, logger, settings, callback_answer, elapsed,
     log_user_action, telegram_retry)
 router = Router()
+_active_downloads: set[tuple[int, int, str, str]] = set()
 
 @router.callback_query(F.data == "noop")
 async def noop(callback: CallbackQuery) -> None:
@@ -59,15 +60,27 @@ async def _download_progress(message: Message | None, label: str):
 @router.callback_query(F.data.startswith("dl:"))
 async def download_book(callback: CallbackQuery) -> None:
     _, book_id, fmt = callback.data.split(":", 2)
-    started_at = monotonic()
-    log_user_action(callback.from_user, callback.message.chat.id, "download_start", book_id=book_id, fmt=fmt)
-    await callback_answer(callback, "Скачиваю...")
-    status_message = await telegram_retry(
-        lambda: callback.message.answer(f"Скачиваю {escape(fmt.upper())}...")
-    )
+    chat_id = callback.message.chat.id
+    download_key = (chat_id, callback.from_user.id, book_id, fmt)
+    if download_key in _active_downloads:
+        await callback_answer(callback, "Уже готовлю файл")
+        return
 
-    async with download_semaphore:
-        await _perform_download(callback, book_id, fmt, status_message, started_at)
+    _active_downloads.add(download_key)
+    try:
+        started_at = monotonic()
+        log_user_action(callback.from_user, chat_id, "download_start", book_id=book_id, fmt=fmt)
+        await callback_answer(callback, "Скачиваю...")
+        status_message = await telegram_retry(
+            lambda: callback.message.answer(f"Скачиваю {escape(fmt.upper())}...")
+        )
+
+        async with download_semaphore:
+            await _perform_download(callback, book_id, fmt, status_message, started_at)
+    finally:
+        _active_downloads.remove(download_key)
+
+
 async def _perform_download(
     callback: CallbackQuery,
     book_id: str,
