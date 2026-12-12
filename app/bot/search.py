@@ -2,18 +2,19 @@ from __future__ import annotations
 
 from time import monotonic
 from html import escape
+from dataclasses import replace
 from aiogram import F, Router
 from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.filters import Command, CommandObject
-from aiogram.types import BotCommand, CallbackQuery, Message
+from aiogram.types import CallbackQuery, Message
 from app.flibusta import FlibustaError
-from app.pagination import SEARCH_PAGE_SIZE, total_pages
+from app.pagination import total_pages
 from app.bot.runtime import (AUTHOR_MODE, BOOK_MODE, AUTHOR_SEARCH_BUTTON, BOOK_SEARCH_BUTTON,
-    AuthorSession, SearchSession, author_sessions, flibusta, logger, search_sessions, settings,
+    AuthorSession, author_sessions, flibusta, logger, search_sessions, settings,
     user_search_modes, callback_answer, elapsed, log_user_action, telegram_retry)
 from app.bot.views import (_author_results_keyboard, _author_results_text, _create_author_session,
-    _create_search_session, _search_results_keyboard, _search_results_text)
+    _create_search_session, _search_results_keyboard, _search_results_text, main_reply_keyboard)
 router = Router()
 
 @router.message(Command("start"))
@@ -234,7 +235,7 @@ async def show_author_books(callback: CallbackQuery) -> None:
             error=str(exc),
             duration=elapsed(started_at),
         )
-        await telegram_retry(lambda: callback.message.answer(str(exc)))
+        await telegram_retry(lambda exc=exc: callback.message.answer(str(exc)))
         return
 
     if not books:
@@ -293,7 +294,7 @@ async def send_search_results(message: Message, query: str) -> None:
             error=str(exc),
             duration=elapsed(started_at),
         )
-        await telegram_retry(lambda: message.answer(str(exc)))
+        await telegram_retry(lambda exc=exc: message.answer(str(exc)))
         return
 
     if not results:
@@ -346,7 +347,7 @@ async def send_author_results(message: Message, query: str) -> None:
             error=str(exc),
             duration=elapsed(started_at),
         )
-        await telegram_retry(lambda: message.answer(str(exc)))
+        await telegram_retry(lambda exc=exc: message.answer(str(exc)))
         return
 
     if not authors:

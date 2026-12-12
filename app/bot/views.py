@@ -3,12 +3,12 @@ from __future__ import annotations
 import re
 from html import escape
 from uuid import uuid4
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, KeyboardButton, ReplyKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from app.flibusta import AuthorResult, BookDetails, SearchResult
 from app.pagination import SEARCH_PAGE_SIZE, page_items, total_pages
-from app.bot.runtime import (AUTHOR_MODE, BOOK_MODE, AUTHOR_SEARCH_BUTTON, BOOK_SEARCH_BUTTON,
-    AuthorSession, Card, SearchSession, author_sessions, cards, logger, search_sessions)
+from app.bot.runtime import (AUTHOR_SEARCH_BUTTON, BOOK_SEARCH_BUTTON, AuthorSession, Card,
+    SearchSession, author_sessions, search_sessions)
 
 PREVIEW_LENGTH = 250
 ROLE_LABELS = {"author": ("✍️ Автор", "Книги автора"), "translator": ("Перевод", "Переводы"),

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from asyncio import sleep
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -10,7 +9,7 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.types import BotCommand
 from app.bot.routes import router
-from app.bot.runtime import flibusta, logger, log_startup_config, settings, telegram_retry
+from app.bot.runtime import flibusta, logger, log_startup_config, settings
 
 async def setup_bot_commands(bot: Bot) -> None:
     await bot.set_my_commands([

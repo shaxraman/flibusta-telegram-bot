@@ -8,7 +8,7 @@ from typing import Awaitable, Callable, TypeVar
 from urllib.parse import urlparse
 
 from aiogram.exceptions import TelegramBadRequest, TelegramEntityTooLarge, TelegramNetworkError
-from aiogram.types import CallbackQuery, User
+from aiogram.types import CallbackQuery, InlineKeyboardButton, User
 
 from app.config import Settings
 from app.flibusta import AuthorResult, BookDetails, FlibustaClient, SearchResult

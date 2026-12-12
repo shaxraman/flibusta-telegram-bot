@@ -1,18 +1,15 @@
 from __future__ import annotations
 
-import logging
 from asyncio import create_task, timeout
 from contextlib import asynccontextmanager
 from html import escape
 from time import monotonic
-from typing import Callable
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramEntityTooLarge, TelegramRetryAfter
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from app.flibusta import DownloadFormat, DownloadTooLarge, FlibustaError
-from app.bot.runtime import (download_semaphore, flibusta, logger, settings, callback_answer, elapsed,
+from app.bot.runtime import (PROGRESS_INTERVAL, download_semaphore, flibusta, logger, settings, callback_answer, elapsed,
     log_user_action, telegram_retry)
-from app.bot.views import _display_size
 router = Router()
 
 @router.callback_query(F.data == "noop")

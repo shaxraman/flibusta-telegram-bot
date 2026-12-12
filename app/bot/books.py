@@ -8,12 +8,13 @@ from uuid import uuid4
 from aiogram import F, Router
 from aiogram.types import CallbackQuery, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from app.flibusta import DownloadFormat, FlibustaError, SearchResult
+from app.flibusta import FlibustaError, SearchResult
 from app.pagination import SEARCH_PAGE_SIZE, page_items, total_pages
-from app.bot.runtime import (Card, cards, flibusta, logger, search_sessions, settings, version_slots,
+from app.bot.runtime import (Card, cards, flibusta, search_sessions, settings, version_slots,
     callback_answer, elapsed, log_user_action, telegram_retry)
 from app.bot.views import (_book_text, _create_search_session, _formats_keyboard, _page_buttons,
-    _prune_sessions, _search_results_keyboard, _search_results_text, _version_count)
+    _choices, _display_size, _prune_sessions, _search_results_keyboard, _search_results_text,
+    _version_count, ROLE_LABELS)
 router = Router()
 
 @router.callback_query(F.data.startswith("book:"))
@@ -35,7 +36,7 @@ async def _open_book(callback: CallbackQuery, book_id: str, back: InlineKeyboard
             error=str(exc),
             duration=elapsed(started_at),
         )
-        await telegram_retry(lambda: callback.message.answer(str(exc)))
+        await telegram_retry(lambda exc=exc: callback.message.answer(str(exc)))
         return
 
     log_user_action(
@@ -151,7 +152,7 @@ async def show_book_author_books(callback: CallbackQuery) -> None:
             error=str(exc),
             duration=elapsed(started_at),
         )
-        await telegram_retry(lambda: callback.message.answer(str(exc)))
+        await telegram_retry(lambda exc=exc: callback.message.answer(str(exc)))
         return
 
     if not books:
@@ -240,7 +241,7 @@ async def navigate_card(callback: CallbackQuery) -> None:
                 else:
                     books = await flibusta.related_books(path, role, settings.author_books_limit)
             except FlibustaError as exc:
-                await telegram_retry(lambda: callback.message.answer(escape(str(exc))))
+                await telegram_retry(lambda exc=exc: callback.message.answer(escape(str(exc))))
                 return
             if books:
                 session = _create_search_session(
