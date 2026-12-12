@@ -6,12 +6,13 @@ from html import escape
 from time import monotonic
 from uuid import uuid4
 from aiogram import F, Router
-from aiogram.types import CallbackQuery, InlineKeyboardButton
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import CallbackQuery, InlineKeyboardButton, LinkPreviewOptions, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from app.flibusta import FlibustaError, SearchResult
 from app.pagination import SEARCH_PAGE_SIZE, page_items, total_pages
 from app.bot.runtime import (Card, cards, flibusta, search_sessions, settings, version_slots,
-    callback_answer, elapsed, log_user_action, telegram_retry)
+    callback_answer, elapsed, log_user_action, logger, telegram_retry)
 from app.bot.views import (_book_text, _create_search_session, _formats_keyboard, _page_buttons,
     _choices, _display_size, _prune_sessions, _search_results_keyboard, _search_results_text,
     _version_count, ROLE_LABELS)
@@ -52,8 +53,23 @@ async def _open_book(callback: CallbackQuery, book_id: str, back: InlineKeyboard
     key = uuid4().hex[:10]
     card = Card(callback.from_user.id, callback.message.chat.id, details, back)
     cards[key] = card
-    send = callback.message.edit_text if back else callback.message.answer
-    await telegram_retry(lambda: send(_book_text(details), reply_markup=_formats_keyboard(card, key)))
+    await _render_book_card(callback.message, card, key, edit=back is not None)
+
+
+async def _render_book_card(message: Message, card: Card, key: str, *, edit: bool) -> None:
+    send = message.edit_text if edit else message.answer
+    text = _book_text(card.details)
+    keyboard = _formats_keyboard(card, key)
+    if card.details.cover_url:
+        preview = LinkPreviewOptions(url=card.details.cover_url, prefer_small_media=True)
+        try:
+            await telegram_retry(lambda: send(text, reply_markup=keyboard, link_preview_options=preview))
+            return
+        except TelegramBadRequest:
+            logger.debug("Telegram rejected book card with cover preview", exc_info=True)
+    await telegram_retry(lambda: send(text, reply_markup=keyboard, link_preview_options=LinkPreviewOptions(is_disabled=True)))
+
+
 async def _version_label(item: SearchResult, number: int) -> str:
     try:
         async with timeout(4):
@@ -209,9 +225,7 @@ async def navigate_card(callback: CallbackQuery) -> None:
     keyboard = InlineKeyboardBuilder()
     await callback_answer(callback, "Загружаю книги…" if action == "open" else None)
     if action == "home":
-        await telegram_retry(lambda: callback.message.edit_text(
-            _book_text(details), reply_markup=_formats_keyboard(card, key)
-        ))
+        await _render_book_card(callback.message, card, key, edit=True)
         return
     if action == "text":
         annotation = details.annotation or ""

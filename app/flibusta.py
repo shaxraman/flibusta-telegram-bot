@@ -59,6 +59,7 @@ class BookDetails:
     translator_refs: list[AuthorResult] = field(default_factory=list)
     illustrator_refs: list[AuthorResult] = field(default_factory=list)
     series: list[tuple[str, str]] = field(default_factory=list)
+    cover_url: str | None = None
 
 
 class FlibustaError(RuntimeError):
@@ -502,6 +503,11 @@ def parse_book_details(markup: str, base_url: str, book_id: str, page_url: str) 
     file_size, pages = _extract_book_stats(soup)
 
     formats = _extract_formats(soup, base_url, book_id)
+    cover = main.select_one('img[alt="Cover image"][src], img[title="Cover image"][src]')
+    cover_src = cover["src"].strip() if cover else ""
+    cover_url = urljoin(page_url, cover_src) if cover_src else None
+    if cover_url and urlparse(cover_url).scheme not in {"https", "http"}:
+        cover_url = None
 
     return BookDetails(
         book_id=book_id,
@@ -519,6 +525,7 @@ def parse_book_details(markup: str, base_url: str, book_id: str, page_url: str) 
         translator_refs=translators,
         illustrator_refs=illustrators,
         series=series,
+        cover_url=cover_url,
     )
 
 

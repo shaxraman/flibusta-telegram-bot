@@ -103,6 +103,7 @@ def test_parse_book_details() -> None:
     <a href="/a/1">Михаил Булгаков</a>
     <a href="/g/1">Роман</a>
     <h2>Аннотация</h2>
+    <img src="/ib/14/604414/1_12.png" alt="Cover image">
     <p>Роман о визите Воланда в Москву.</p>
     <p>Мастер и Маргарита 20K, 11 с. (читать)</p>
     <a href="/b/123/fb2">fb2</a>
@@ -120,6 +121,7 @@ def test_parse_book_details() -> None:
     assert details.annotation == "Роман о визите Воланда в Москву."
     assert [item.code for item in details.formats] == ["fb2", "epub"]
     assert details.formats[0].url == "https://flibusta.is/b/123/fb2"
+    assert details.cover_url == "https://flibusta.is/ib/14/604414/1_12.png"
 
 
 def test_parse_book_details_separates_translators_and_illustrators() -> None:
