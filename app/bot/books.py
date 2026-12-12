@@ -58,9 +58,18 @@ async def _open_book(callback: CallbackQuery, book_id: str, back: InlineKeyboard
 
 async def _render_book_card(message: Message, card: Card, key: str, *, edit: bool) -> None:
     send = message.edit_text if edit else message.answer
+    text = _book_text(card.details)
+    keyboard = _formats_keyboard(card, key)
+    if card.details.cover_url:
+        preview = LinkPreviewOptions(url=card.details.cover_url, prefer_small_media=True)
+        try:
+            await telegram_retry(lambda: send(text, reply_markup=keyboard, link_preview_options=preview))
+            return
+        except (TelegramBadRequest, TelegramEntityTooLarge):
+            logger.debug("Telegram rejected book card with cover preview", exc_info=True)
     await telegram_retry(lambda: send(
-        _book_text(card.details),
-        reply_markup=_formats_keyboard(card, key),
+        text,
+        reply_markup=keyboard,
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     ))
 

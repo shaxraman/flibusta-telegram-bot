@@ -199,8 +199,6 @@ def _book_text(details: BookDetails) -> str:
         if len(preview) > PREVIEW_LENGTH:
             preview = preview[:PREVIEW_LENGTH - 1].rsplit(" ", 1)[0].rstrip(".,") + "…"
         lines.append("\n" + escape(preview))
-    if details.cover_url:
-        lines.append(f'<a href="{escape(details.cover_url, quote=True)}">🖼 Обложка</a>')
     if not details.formats:
         lines.append("Доступные форматы не найдены.")
     return "\n".join(lines)
