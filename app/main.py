@@ -20,6 +20,7 @@ from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
+    InlineKeyboardMarkup,
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
@@ -28,7 +29,7 @@ from aiogram.types import User
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from app.config import Settings
-from app.flibusta import AuthorResult, BookDetails, FlibustaClient, FlibustaError
+from app.flibusta import AuthorResult, BookDetails, DownloadFormat, DownloadTooLarge, FlibustaClient, FlibustaError
 from app.pagination import SEARCH_PAGE_SIZE, page_items, total_pages
 
 settings = Settings()
@@ -506,7 +507,8 @@ async def _perform_download(
             )
             return
 
-        max_bytes = min(settings.max_download_mb, settings.telegram_max_upload_mb) * 1024 * 1024
+        limit_mb = min(settings.max_download_mb, settings.telegram_max_upload_mb)
+        max_bytes = limit_mb * 1024 * 1024
         log_user_action(
             callback.from_user,
             callback.message.chat.id,
@@ -515,7 +517,11 @@ async def _perform_download(
             fmt=fmt,
             url=target.url,
         )
-        content, filename, _content_type = await flibusta.download(target.url, max_bytes=max_bytes)
+        try:
+            content, filename, _content_type = await flibusta.download(target.url, max_bytes=max_bytes)
+        except DownloadTooLarge as exc:
+            await offer_direct_download(callback, status_message, target, str(exc))
+            return
     except FlibustaError as exc:
         log_user_action(
             callback.from_user,
@@ -542,9 +548,10 @@ async def _perform_download(
             telegram_max_upload_mb=settings.telegram_max_upload_mb,
             duration=elapsed(started_at),
         )
-        await update_download_status(
+        await offer_direct_download(
             callback,
             status_message,
+            target,
             f"Файл {size_mb:.1f} МБ больше лимита отправки Telegram "
             f"({settings.telegram_max_upload_mb} МБ).",
         )
@@ -566,10 +573,14 @@ async def _perform_download(
         f"Файл скачан ({size_mb:.1f} МБ), отправляю в Telegram...",
     )
 
-    sent = await telegram_retry(
-        lambda: callback.message.answer_document(BufferedInputFile(content, filename=filename)),
-        attempts=4,
-    )
+    try:
+        sent = await telegram_retry(
+            lambda: callback.message.answer_document(BufferedInputFile(content, filename=filename)),
+            attempts=4,
+        )
+    except TelegramEntityTooLarge:
+        await offer_direct_download(callback, status_message, target, "Файл слишком большой для Telegram.")
+        return
     if sent is None:
         log_user_action(
             callback.from_user,
@@ -601,17 +612,34 @@ async def _perform_download(
     )
 
 
+async def offer_direct_download(
+    callback: CallbackQuery,
+    status_message: Message | None,
+    target: DownloadFormat,
+    reason: str,
+) -> None:
+    log_user_action(callback.from_user, callback.message.chat.id, "download_too_large", fmt=target.code)
+    button = InlineKeyboardButton(text=f"Скачать {target.label} напрямую", url=target.url)
+    await update_download_status(
+        callback,
+        status_message,
+        f"{reason}\nЕсли с VPN файл не скачивается, попробуй сменить сервер VPN.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
+    )
+
+
 async def update_download_status(
     callback: CallbackQuery,
     status_message: Message | None,
     text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> None:
     safe_text = escape(text)
     if isinstance(status_message, Message):
-        updated = await telegram_retry(lambda: status_message.edit_text(safe_text))
+        updated = await telegram_retry(lambda: status_message.edit_text(safe_text, reply_markup=reply_markup))
         if updated is not None:
             return
-    await telegram_retry(lambda: callback.message.answer(safe_text))
+    await telegram_retry(lambda: callback.message.answer(safe_text, reply_markup=reply_markup))
 
 
 async def send_search_results(message: Message, query: str) -> None:
@@ -732,8 +760,7 @@ async def telegram_retry(
         try:
             return await call()
         except TelegramEntityTooLarge:
-            logger.exception("Telegram rejected upload: request entity too large")
-            return None
+            raise
         except TelegramNetworkError:
             if attempt == attempts:
                 logger.exception("Telegram request failed after %d attempts", attempts)

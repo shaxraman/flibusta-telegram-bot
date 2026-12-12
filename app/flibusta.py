@@ -4,7 +4,7 @@ import html
 import logging
 import re
 import zipfile
-from asyncio import Semaphore, gather, sleep
+from asyncio import sleep
 from io import BytesIO
 from dataclasses import dataclass
 from time import monotonic
@@ -17,8 +17,6 @@ from bs4 import BeautifulSoup
 logger = logging.getLogger(__name__)
 DOWNLOAD_CHUNK_SIZE = 256 * 1024
 DOWNLOAD_PROGRESS_INTERVAL_SECONDS = 5
-SEARCH_ENRICH_DUPLICATES_LIMIT = 6
-SEARCH_ENRICH_CONCURRENCY = 3
 DETAILS_CACHE_TTL_SECONDS = 300
 DETAILS_CACHE_MAX_ENTRIES = 200
 
@@ -28,7 +26,6 @@ class SearchResult:
     book_id: str
     title: str
     author: str | None
-    hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +59,12 @@ class BookDetails:
 
 class FlibustaError(RuntimeError):
     pass
+
+
+class DownloadTooLarge(FlibustaError):
+    def __init__(self, max_bytes: int, subject: str = "Файл") -> None:
+        limit_mb = max_bytes / (1024 * 1024)
+        super().__init__(f"{subject} превышает лимит бота в {limit_mb:g} МБ.")
 
 
 class FlibustaClient:
@@ -103,8 +106,7 @@ class FlibustaClient:
 
         url = f"{self.base_url}/booksearch?ask={quote_plus(query)}"
         response = await self._get(url)
-        results = parse_search_results(response.text, limit=limit)
-        return await self._enrich_duplicate_search_results(results)
+        return parse_search_results(response.text, limit=limit)
 
     async def search_authors(self, query: str, limit: int = 20) -> list[AuthorResult]:
         query = query.strip()
@@ -138,37 +140,6 @@ class FlibustaClient:
             self._details_cache.pop(oldest_book_id, None)
         self._details_cache[book_id] = (monotonic(), details)
         return details
-
-    async def _enrich_duplicate_search_results(self, results: list[SearchResult]) -> list[SearchResult]:
-        book_ids = _duplicate_result_ids(results)[:SEARCH_ENRICH_DUPLICATES_LIMIT]
-        if not book_ids:
-            return results
-
-        semaphore = Semaphore(SEARCH_ENRICH_CONCURRENCY)
-
-        async def load_hint(book_id: str) -> tuple[str, str | None]:
-            async with semaphore:
-                try:
-                    details = await self.details(book_id)
-                except FlibustaError:
-                    logger.debug("Search enrichment failed: book_id=%s", book_id, exc_info=True)
-                    return book_id, None
-                return book_id, _details_result_hint(details)
-
-        loaded = await gather(*(load_hint(book_id) for book_id in book_ids))
-        hints = {book_id: hint for book_id, hint in loaded if hint}
-        if not hints:
-            return results
-
-        return [
-            SearchResult(
-                book_id=item.book_id,
-                title=item.title,
-                author=item.author,
-                hint=item.hint or hints.get(item.book_id),
-            )
-            for item in results
-        ]
 
     async def download(self, url: str, max_bytes: int) -> tuple[bytes, str, str]:
         response, content = await self._download(url, max_bytes)
@@ -289,7 +260,7 @@ class FlibustaClient:
                 response.raise_for_status()
                 content_length = _int_header(response.headers.get("content-length"))
                 if content_length and content_length > max_bytes:
-                    raise FlibustaError("Файл больше лимита Telegram для этого бота.")
+                    raise DownloadTooLarge(max_bytes)
 
                 logger.debug(
                     "Flibusta download stream start: url=%s content_type=%s content_length=%s",
@@ -304,7 +275,7 @@ class FlibustaClient:
                 async for chunk in response.aiter_bytes(DOWNLOAD_CHUNK_SIZE):
                     downloaded += len(chunk)
                     if downloaded > max_bytes:
-                        raise FlibustaError("Файл больше лимита Telegram для этого бота.")
+                        raise DownloadTooLarge(max_bytes)
 
                     chunks.append(chunk)
                     now = monotonic()
@@ -872,7 +843,7 @@ def _unzip_fb2_if_needed(
 
             info = archive.getinfo(fb2_names[0])
             if info.file_size > max_bytes:
-                raise FlibustaError("Распакованный FB2 больше лимита Telegram для этого бота.")
+                raise DownloadTooLarge(max_bytes, "Распакованный FB2")
 
             unpacked = archive.read(info)
             unpacked_name = _safe_archive_filename(info.filename) or _zip_filename_to_fb2(filename)
