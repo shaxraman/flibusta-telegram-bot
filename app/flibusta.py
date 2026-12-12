@@ -8,7 +8,7 @@ from asyncio import sleep
 from io import BytesIO
 from dataclasses import dataclass, field
 from time import monotonic
-from typing import Iterable
+from typing import Callable, Iterable
 from urllib.parse import quote_plus, urljoin, urlparse
 
 import httpx
@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup
 logger = logging.getLogger(__name__)
 DOWNLOAD_CHUNK_SIZE = 256 * 1024
 DOWNLOAD_PROGRESS_INTERVAL_SECONDS = 5
+ProgressCallback = Callable[[int, int | None], None]
 DETAILS_CACHE_TTL_SECONDS = 300
 DETAILS_CACHE_MAX_ENTRIES = 200
 
@@ -148,8 +149,10 @@ class FlibustaClient:
         self._details_cache[book_id] = (monotonic(), details)
         return details
 
-    async def download(self, url: str, max_bytes: int) -> tuple[bytes, str, str]:
-        response, content = await self._download(url, max_bytes)
+    async def download(
+        self, url: str, max_bytes: int, *, on_progress: ProgressCallback | None = None
+    ) -> tuple[bytes, str, str]:
+        response, content = await self._download(url, max_bytes, on_progress)
         logger.debug(
             "Flibusta download response: url=%s status=%s content_type=%s content_length=%s",
             _safe_log_url(str(response.url)),
@@ -185,12 +188,14 @@ class FlibustaClient:
 
         raise FlibustaError("Не удалось подключиться к Flibusta.") from last_error
 
-    async def _download(self, url: str, max_bytes: int) -> tuple[httpx.Response, bytes]:
+    async def _download(
+        self, url: str, max_bytes: int, on_progress: ProgressCallback | None = None
+    ) -> tuple[httpx.Response, bytes]:
         last_error: httpx.HTTPError | None = None
 
         for attempt in range(1, self.retries + 1):
             try:
-                return await self._download_following_redirects(url, max_bytes)
+                return await self._download_following_redirects(url, max_bytes, on_progress)
             except httpx.HTTPStatusError as exc:
                 status_code = exc.response.status_code
                 if status_code not in {429, 500, 502, 503, 504} or attempt == self.retries:
@@ -236,7 +241,9 @@ class FlibustaClient:
 
         raise FlibustaError("Слишком много redirect от Flibusta при скачивании.")
 
-    async def _download_following_redirects(self, url: str, max_bytes: int) -> tuple[httpx.Response, bytes]:
+    async def _download_following_redirects(
+        self, url: str, max_bytes: int, on_progress: ProgressCallback | None = None
+    ) -> tuple[httpx.Response, bytes]:
         current_url = url
         seen_urls: set[str] = set()
 
@@ -277,6 +284,8 @@ class FlibustaClient:
                 )
 
                 chunks: list[bytes] = []
+                # aiter_bytes returns decoded bytes, Content-Length can describe compressed data.
+                total = content_length if response.headers.get("content-encoding", "identity") == "identity" else None
                 downloaded = 0
                 last_progress_at = monotonic()
                 async for chunk in response.aiter_bytes(DOWNLOAD_CHUNK_SIZE):
@@ -285,6 +294,8 @@ class FlibustaClient:
                         raise DownloadTooLarge(max_bytes)
 
                     chunks.append(chunk)
+                    if on_progress is not None:
+                        on_progress(downloaded, total)
                     now = monotonic()
                     if now - last_progress_at >= DOWNLOAD_PROGRESS_INTERVAL_SECONDS:
                         logger.debug(

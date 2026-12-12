@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import logging
 import re
-from asyncio import Semaphore, gather, sleep, timeout
+from asyncio import Semaphore, create_task, gather, sleep, timeout
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from html import escape
 from time import monotonic
@@ -14,7 +15,13 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ChatAction, ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramEntityTooLarge, TelegramNetworkError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramEntityTooLarge,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+)
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     BotCommand,
@@ -49,6 +56,7 @@ AUTHOR_SEARCH_BUTTON = "Поиск автора"
 BOOK_MODE = "book"
 AUTHOR_MODE = "author"
 DOWNLOAD_CONCURRENCY = 2
+PROGRESS_INTERVAL = 3
 
 router = Router()
 
@@ -558,6 +566,51 @@ async def noop(callback: CallbackQuery) -> None:
     await callback_answer(callback)
 
 
+def _progress_text(label: str, received: int, total: int | None) -> str:
+    def mb(value: int) -> str:
+        return f"{value / (1024 * 1024):.1f}".removesuffix(".0").replace(".", ",")
+
+    text = f"Скачиваю {label}… {mb(received)}"
+    if total and total >= received:
+        return f"{text} из {mb(total)} МБ · {received * 100 // total}%"
+    return f"{text} МБ"
+
+
+@asynccontextmanager
+async def _download_progress(message: Message | None, label: str):
+    if message is None:
+        yield None
+        return
+
+    next_update = monotonic() + PROGRESS_INTERVAL
+    pending = None
+
+    async def edit(text: str) -> None:
+        nonlocal next_update
+        try:
+            async with timeout(2):
+                await message.edit_text(escape(text))
+        except TelegramRetryAfter as exc:
+            next_update = monotonic() + exc.retry_after
+        except (TelegramAPIError, TimeoutError):
+            logger.debug("Skipped download progress update", exc_info=True)
+
+    def report(received: int, total: int | None) -> None:
+        nonlocal pending, next_update
+        now = monotonic()
+        if now < next_update or received == total or (pending and not pending.done()):
+            return
+        next_update = now + PROGRESS_INTERVAL
+        pending = create_task(edit(_progress_text(label, received, total)))
+
+    try:
+        yield report
+    finally:
+        # Finish the last edit before replacing the status with the upload or error text.
+        if pending:
+            await pending
+
+
 @router.callback_query(F.data.startswith("dl:"))
 async def download_book(callback: CallbackQuery) -> None:
     _, book_id, fmt = callback.data.split(":", 2)
@@ -609,7 +662,10 @@ async def _perform_download(
             url=target.url,
         )
         try:
-            content, filename, _content_type = await flibusta.download(target.url, max_bytes=max_bytes)
+            async with _download_progress(status_message, target.label) as report:
+                content, filename, _content_type = await flibusta.download(
+                    target.url, max_bytes=max_bytes, on_progress=report
+                )
         except DownloadTooLarge as exc:
             await offer_direct_download(callback, status_message, target, str(exc))
             return
@@ -727,7 +783,15 @@ async def update_download_status(
 ) -> None:
     safe_text = escape(text)
     if isinstance(status_message, Message):
-        updated = await telegram_retry(lambda: status_message.edit_text(safe_text, reply_markup=reply_markup))
+        try:
+            updated = await telegram_retry(lambda: status_message.edit_text(safe_text, reply_markup=reply_markup))
+        except TelegramRetryAfter:
+            logger.warning("Telegram rate limited download status edit")
+            return
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc):
+                return
+            updated = None
         if updated is not None:
             return
     await telegram_retry(lambda: callback.message.answer(safe_text, reply_markup=reply_markup))
